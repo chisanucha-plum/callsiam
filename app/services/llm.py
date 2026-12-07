@@ -6,11 +6,10 @@ from typing import Dict, Generator, List
 
 from app.configuration import Configuration
 from app.constants import SSE_DATA_PREFIX, SSE_DONE_MESSAGE
-from app.services._core import get_http_pool
+from app.services._core import get_http_session
 
 logger = logging.getLogger(__name__)
 
-# API endpoint
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
@@ -18,42 +17,26 @@ class LLMService:
     """LLM service with streaming support via OpenRouter."""
 
     def __init__(self, config: Configuration) -> None:
-        """Initialize LLM service.
-
-        Args:
-            config: Application configuration.
-        """
+        """Initialize LLM service."""
         self._config = config
-        self._http = get_http_pool()
+        self._http = get_http_session()
         logger.info("LLM initialized (model=%s)", config.llm.model)
 
     def stream(self, messages: List[Dict[str, str]]) -> Generator[str, None, None]:
-        """Stream LLM response.
-
-        Args:
-            messages: Chat history.
-
-        Yields:
-            Response text chunks.
-        """
-        headers = self._build_headers()
-        payload = self._build_payload(messages)
-
+        """Stream LLM response text chunks."""
         try:
-            response = self._http.post(
+            with self._http.post(
                 OPENROUTER_API_URL,
-                headers=headers,
-                json=payload,
+                headers=self._build_headers(),
+                json=self._build_payload(messages),
                 stream=True,
                 timeout=self._config.api_timeouts.long,
-            )
+            ) as response:
+                if response.status_code != 200:
+                    logger.error("LLM error: %d", response.status_code)
+                    return
 
-            if response.status_code != 200:
-                logger.error("LLM error: %d", response.status_code)
-                return
-
-            # Use raw requests.Response for streaming
-            yield from self._process_stream(response)
+                yield from self._process_stream(response)
 
         except Exception as exc:
             logger.error("LLM stream failed: %s", exc)
@@ -82,13 +65,11 @@ class LLMService:
             if not line:
                 continue
 
-            line_str = line.decode("utf-8")
-
+            line_str = line.decode("utf-8", errors="replace")
             if not line_str.startswith(SSE_DATA_PREFIX):
                 continue
 
             data_str = line_str[len(SSE_DATA_PREFIX):].strip()
-
             if data_str == SSE_DONE_MESSAGE:
                 break
 
@@ -98,10 +79,12 @@ class LLMService:
 
     @staticmethod
     def _extract_content(data_str: str) -> str:
-        """Extract content from SSE data."""
+        """Extract delta content from an SSE JSON chunk."""
         try:
             chunk = json.loads(data_str)
-            delta = chunk.get("choices", [{}])[0].get("delta", {})
-            return delta.get("content", "")
+            choices = chunk.get("choices") or []
+            if not choices:
+                return ""
+            return choices[0].get("delta", {}).get("content") or ""
         except Exception:
             return ""
