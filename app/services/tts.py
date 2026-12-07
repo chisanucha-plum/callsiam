@@ -1,124 +1,61 @@
-"""Text-to-Speech service using Edge TTS API with caching."""
+"""Text-to-Speech service using an OpenAI-compatible Edge TTS API with LRU caching."""
 
 import json
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Tuple
+from collections import OrderedDict
+from typing import Optional
 
 from app.configuration import Configuration
 from app.constants import THAI_CHAR_PATTERN
-from app.services._core import ResponseCache, get_http_pool, make_cache_key
+from app.services._core import get_http_session
 
 logger = logging.getLogger(__name__)
 
-# Technical constants
 RESPONSE_FORMAT = "mp3"
 PATTERN_INVALID_CHARS = r"[^\u0000-\u007F\u0E00-\u0E7F\s.,!?]"
 PATTERN_MULTIPLE_SPACES = r"\s+"
-
-# Common Thai phrases for preloading
-COMMON_PHRASES = [
-    "สวัสดีครับ",
-    "สวัสดีค่ะ",
-    "ขอบคุณครับ",
-    "ขอบคุณค่ะ",
-    "เข้าใจแล้วครับ",
-    "เข้าใจแล้วค่ะ",
-    "ได้เลยครับ",
-    "ได้เลยค่ะ",
-]
+CACHE_MAX_SIZE = 100
 
 
 class TTSService:
-    """Text-to-Speech service with response caching."""
+    """Text-to-Speech service with in-memory LRU response caching."""
 
-    def __init__(self, config: Configuration) -> None:
-        """Initialize TTS service.
-
-        Args:
-            config: Application configuration.
-        """
+    def __init__(self, config: Configuration, cache_max_size: int = CACHE_MAX_SIZE) -> None:
+        """Initialize TTS service."""
         self._config = config
-        self._http = get_http_pool()
-        self._cache = ResponseCache(max_size=100)
+        self._http = get_http_session()
+        self._cache: "OrderedDict[str, bytes]" = OrderedDict()
+        self._cache_max_size = max(1, cache_max_size)
         self._min_length = config.text_processing.min_text_length
-        self._executor = ThreadPoolExecutor(max_workers=3)
-
-        # Preload common phrases
-        self._preload_common_phrases()
-        logger.info("TTS initialized (voice=%s, cache_enabled=true)", config.tts.voice)
+        logger.info("TTS initialized (voice=%s)", config.tts.voice)
 
     def fetch_mp3(self, text: str) -> Optional[bytes]:
-        """Convert text to MP3.
-
-        Args:
-            text: Text to synthesize.
-
-        Returns:
-            MP3 bytes or None on error.
-        """
+        """Convert text to MP3 bytes, serving from LRU cache when available."""
         cleaned = self._clean_text(text)
-
         if not self._is_valid_text(cleaned):
             return None
 
-        # Check cache first
-        cache_key = make_cache_key(cleaned)
-        cached = self._cache.get(cache_key)
-        if cached:
-            logger.debug("TTS cache hit: %s", text[:30])
-            return cached
+        if cleaned in self._cache:
+            self._cache.move_to_end(cleaned)
+            logger.debug("TTS cache hit: %s", cleaned[:30])
+            return self._cache[cleaned]
 
-        # Generate new
         mp3_data = self._generate(cleaned)
-
-        # Store in cache
         if mp3_data:
-            self._cache.put(cache_key, mp3_data)
+            self._cache[cleaned] = mp3_data
+            if len(self._cache) > self._cache_max_size:
+                self._cache.popitem(last=False)
 
         return mp3_data
 
-    def fetch_batch(self, texts: List[str]) -> List[Tuple[str, Optional[bytes]]]:
-        """Process multiple texts in parallel.
-
-        Args:
-            texts: List of texts to synthesize.
-
-        Returns:
-            List of (text, mp3_bytes) tuples.
-        """
-        futures = {
-            self._executor.submit(self.fetch_mp3, text): text
-            for text in texts
-        }
-
-        results = []
-        for future in as_completed(futures):
-            text = futures[future]
-            try:
-                mp3_data = future.result()
-                results.append((text, mp3_data))
-            except Exception as exc:
-                logger.error("Batch TTS failed for '%s': %s", text, exc)
-                results.append((text, None))
-
-        return results
-
-    def close(self) -> None:
-        """Shutdown service."""
-        self._executor.shutdown(wait=True)
-        logger.info("TTS service closed")
-
     def _generate(self, text: str) -> Optional[bytes]:
-        """Call TTS API to generate MP3."""
-        payload = self._build_payload(text)
-
+        """Call TTS API to synthesize MP3 audio."""
         try:
             response = self._http.post(
                 self._config.tts.url,
                 headers=self._build_headers(),
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                data=json.dumps(self._build_payload(text), ensure_ascii=False).encode("utf-8"),
                 timeout=self._config.api_timeouts.default,
             )
 
@@ -126,32 +63,22 @@ class TTSService:
                 logger.error("TTS error: %d", response.status_code)
                 return None
 
-            return response.content if response.content else None
+            return response.content or None
 
         except Exception as exc:
             logger.error("TTS generation failed: %s", exc)
             return None
 
-    def _preload_common_phrases(self) -> None:
-        """Preload cache with common phrases."""
-        logger.debug("Preloading %d common phrases", len(COMMON_PHRASES))
-        for phrase in COMMON_PHRASES:
-            cache_key = make_cache_key(phrase)
-            if self._cache.get(cache_key) is None:
-                mp3_data = self._generate(phrase)
-                if mp3_data:
-                    self._cache.put(cache_key, mp3_data)
-
     @staticmethod
     def _clean_text(text: str) -> str:
-        """Clean and normalize text."""
+        """Clean and normalize text for synthesis."""
         text = re.sub(PATTERN_INVALID_CHARS, "", text)
         text = re.sub(THAI_CHAR_PATTERN, "", text)
         text = re.sub(PATTERN_MULTIPLE_SPACES, " ", text)
         return text.strip()
 
     def _is_valid_text(self, text: str) -> bool:
-        """Check if text is valid."""
+        """Check whether text meets minimum length for synthesis."""
         return bool(text and len(text) >= self._min_length)
 
     def _build_headers(self) -> dict:

@@ -14,7 +14,8 @@
   "vad": {
     "padding_frames": 4,
     "max_silence_frames": 10,
-    "rms_threshold": 180
+    "rms_threshold": 180,
+    "max_speech_frames": 750
   },
   "tts": {
     "url": "http://localhost:5050/v1/audio/speech",
@@ -34,8 +35,8 @@
   },
   "text_processing": {
     "min_text_length": 2,
-    "sentence_pattern": "(ครับ|ค่ะ|นะ|จ้า|เลย|ไหม|[.!?])",
-    "max_buffer_length": 30
+    "sentence_pattern": "(ไหมครับ|ไหมคะ|นะครับ|นะคะ|ครับ|ค่ะ|จ้า|[.!?])",
+    "max_buffer_length": 100
   },
   "business": {
     "payment_due_day": 25

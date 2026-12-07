@@ -2,30 +2,23 @@
 
 import logging
 import re
-from typing import Optional
 
 from app.configuration import Configuration
-from app.constants import THAI_CHAR_PATTERN
-from app.services._core import get_http_pool
+from app.constants import AUDIO_CHANNELS, THAI_CHAR_PATTERN
+from app.services._core import get_http_session
 
 logger = logging.getLogger(__name__)
 
-# Technical constants
 AUDIO_ENCODING = "linear16"
-AUDIO_CHANNELS = 1
 
 
 class STTService:
     """Speech-to-Text using Deepgram API."""
 
     def __init__(self, config: Configuration) -> None:
-        """Initialize STT service.
-
-        Args:
-            config: Application configuration.
-        """
+        """Initialize STT service."""
         self._config = config
-        self._http = get_http_pool()
+        self._http = get_http_session()
         logger.info(
             "STT initialized (model=%s, language=%s)",
             config.stt_model,
@@ -33,25 +26,16 @@ class STTService:
         )
 
     def transcribe(self, pcm_bytes: bytes) -> str:
-        """Transcribe PCM audio to text.
-
-        Args:
-            pcm_bytes: PCM audio data (linear16).
-
-        Returns:
-            Transcribed text or empty string on error.
-        """
+        """Transcribe PCM audio (linear16) to text, returning empty string on error."""
         if not pcm_bytes:
             logger.warning("Empty audio data")
             return ""
 
-        url = self._build_url()
-        headers = self._build_headers()
-
         try:
             response = self._http.post(
-                url,
-                headers=headers,
+                self._config.external_apis.deepgram_url,
+                params=self._build_params(),
+                headers=self._build_headers(),
                 data=pcm_bytes,
                 timeout=self._config.api_timeouts.short,
             )
@@ -67,20 +51,17 @@ class STTService:
             logger.error("STT failed: %s", exc)
             return ""
 
-    def _build_url(self) -> str:
-        """Build API URL with parameters."""
+    def _build_params(self) -> dict:
+        """Build Deepgram query parameters."""
         config = self._config
-        punctuate = "true" if config.stt_punctuate else "false"
-
-        return (
-            f"{config.external_apis.deepgram_url}"
-            f"?model={config.stt_model}"
-            f"&language={config.stt_language}"
-            f"&encoding={AUDIO_ENCODING}"
-            f"&sample_rate={config.audio.sample_rate}"
-            f"&channels={AUDIO_CHANNELS}"
-            f"&punctuate={punctuate}"
-        )
+        return {
+            "model": config.stt_model,
+            "language": config.stt_language,
+            "encoding": AUDIO_ENCODING,
+            "sample_rate": config.audio.sample_rate,
+            "channels": AUDIO_CHANNELS,
+            "punctuate": "true" if config.stt_punctuate else "false",
+        }
 
     def _build_headers(self) -> dict:
         """Build HTTP headers."""
@@ -89,8 +70,9 @@ class STTService:
             "Content-Type": f"audio/l16; rate={self._config.audio.sample_rate}",
         }
 
-    def _extract_text(self, response_data: dict) -> str:
-        """Extract transcript from response."""
+    @staticmethod
+    def _extract_text(response_data: dict) -> str:
+        """Extract transcript from Deepgram response."""
         try:
             return response_data["results"]["channels"][0]["alternatives"][0]["transcript"].strip()
         except (KeyError, IndexError, TypeError) as exc:
